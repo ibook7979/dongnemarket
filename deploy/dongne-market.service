@@ -1,0 +1,22 @@
+[Unit]
+Description=Dongne Market Service
+After=network.target
+
+[Service]
+# 실제 서버 사용자명과 설치 경로로 바꾸세요.
+User=ubuntu
+WorkingDirectory=/home/ubuntu/dongne-market-service
+ExecStart=/usr/bin/python3 /home/ubuntu/dongne-market-service/server.py
+Restart=always
+RestartSec=3
+# 관리자 계정·PG 키 같은 비밀 값은 이 파일에 쓰지 말고 아래 env 파일에 넣으세요.
+# /etc/dongne-market.env 예시:
+#   ADMIN_EMAIL=admin@example.com
+#   ADMIN_PASSWORD=...
+#   COOKIE_SECURE=1
+EnvironmentFile=-/etc/dongne-market.env
+Environment=HOST=127.0.0.1
+Environment=PORT=8080
+
+[Install]
+WantedBy=multi-user.target

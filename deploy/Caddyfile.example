@@ -1,0 +1,7 @@
+# 도메인을 실제 주소로 바꾸세요. Caddy가 HTTPS 인증서를 자동 발급합니다.
+town.tgaitech.com {
+    reverse_proxy 127.0.0.1:8080
+    request_body {
+        max_size 10MB
+    }
+}
