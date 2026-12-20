@@ -32,6 +32,20 @@ const initialOf = (name) => esc(String(name || "동").trim().slice(0, 1) || "동
 const conditionLabel = (item) => item.condition === "new" ? "새 상품" : "중고";
 const conditionBadge = (item) => item.kind === "product"
   ? `<span class="badge ${item.condition === "new" ? "condition-new" : "condition-used"}">${conditionLabel(item)}</span> ` : "";
+const CATEGORY_ICONS = {
+  "디지털기기": "📱", "가구·인테리어": "🛋️", "생활·주방": "🍳", "의류·잡화": "👕",
+  "도서·취미": "📚", "스포츠·레저": "🚲", "유아동": "🧸", "기타": "🧺",
+  "AI·컴퓨터": "🤖", "자격 과정 상담": "🎓", "방과후·코딩": "💻", "스마트농업·드론": "🚁",
+  "공간정보·GIS": "🗺️", "외국어": "🌐", "음악·미술": "🎨", "생활 서비스": "🧹",
+};
+const categoryIcon = (c) => CATEGORY_ICONS[c] || "✨";
+const stars = (n) => "★".repeat(Math.round(n)) + "☆".repeat(5 - Math.round(n));
+function mannerBar(temp) {
+  const pct = Math.max(0, Math.min(100, temp));
+  const color = temp >= 50 ? "#e8590c" : temp >= 40 ? "#f2a81d" : temp >= 36.5 ? "#2f9e6e" : "#5b8def";
+  return `<span class="manner"><span class="manner-temp" style="color:${color}">${Number(temp).toFixed(1)}℃</span>
+    <span class="manner-track"><span class="manner-fill" style="width:${pct}%;background:${color}"></span></span></span>`;
+}
 
 async function api(path, options = {}) {
   const res = await fetch(path, {
@@ -73,7 +87,9 @@ function setTab(view) {
 
 function updateHoodButton() {
   const btn = document.getElementById("neighborhoodBtn");
-  btn.textContent = state.user?.neighborhood ? `⌖ ${state.user.neighborhood}` : "⌖ 내 동네";
+  btn.innerHTML = state.user?.neighborhood
+    ? `<span class="hood-name">${esc(state.user.neighborhood)}</span><span class="hood-caret">⌄</span>`
+    : `<span class="hood-name">내 동네</span><span class="hood-caret">⌄</span>`;
 }
 document.getElementById("neighborhoodBtn").addEventListener("click", () => {
   if (!state.user) return showAuth("login");
@@ -111,10 +127,12 @@ function listingCard(item) {
     <span class="listing-main">
       <span>${conditionBadge(item)}<span class="badge${item.kind === "service" ? " amber" : ""}">${esc(item.category)}</span></span>
       <h3>${esc(item.title)}</h3>
-      <span class="meta">${esc(item.neighborhood || "동네 미설정")} · ${agoText(item.created_at)}</span>
+      <span class="meta">${esc(item.neighborhood || "동네 미설정")} · ${item.bumped_at > item.created_at ? `끌올 ${agoText(item.bumped_at)}` : agoText(item.created_at)}</span>
       <span class="card-meta">
         <span class="price${item.price > 0 ? "" : " consult"}">${item.kind === "service" && item.price <= 0 ? "상담 문의" : won(item.price)}</span>
-        <span class="fav-count"><span class="heart" aria-hidden="true">♥</span> ${item.favorite_count}</span>
+        <span class="fav-count"><span aria-label="관심 ${item.favorite_count}"><span class="heart" aria-hidden="true">♥</span> ${item.favorite_count}</span>
+        <span aria-label="채팅 ${item.chat_count || 0}">💬 ${item.chat_count || 0}</span>
+        <span aria-label="조회 ${item.view_count || 0}">👁 ${item.view_count || 0}</span></span>
       </span>
     </span>
   </button>`;
@@ -295,7 +313,15 @@ async function renderHome() {
       <button id="hoodFilter" class="btn secondary" type="button">${state.onlyMineHood ? "전체 동네 보기" : "⌖ 내 동네만 보기"}</button>
       <button id="goNewsBtn" class="btn secondary" type="button">📣 강사 소식</button>
     </div>
-    <div class="chips" aria-label="${state.mode === "product" ? "카테고리" : "분야"}">
+    <div class="cat-grid" aria-label="${state.mode === "product" ? "카테고리" : "분야"}">
+      <button class="cat-cell ${!state.category ? "active" : ""}" data-category="">
+        <span class="cat-icon" aria-hidden="true">🏠</span><span>전체</span></button>
+      ${categories.map((c) => `<button class="cat-cell ${state.category === c ? "active" : ""}" data-category="${esc(c)}">
+        <span class="cat-icon" aria-hidden="true">${categoryIcon(c)}</span><span>${esc(c)}</span></button>`).join("")}
+    </div>
+    <section class="keyword-box" id="keywordBox"></section>
+    <div id="recentArea"></div>
+    <div class="chips" aria-label="빠른 선택">
       <button class="chip ${!state.category ? "active" : ""}" data-category="">전체</button>
       ${categories.map((c) => `<button class="chip ${state.category === c ? "active" : ""}" data-category="${esc(c)}">${esc(c)}</button>`).join("")}
     </div>
@@ -341,6 +367,8 @@ async function renderHome() {
   document.getElementById("goNewsBtn").addEventListener("click", renderNews);
   document.getElementById("newsMoreBtn").addEventListener("click", renderNews);
   loadHomeNews();
+  loadKeywordBox();
+  loadRecent();
   document.getElementById("hoodFilter").addEventListener("click", () => {
     if (!state.onlyMineHood && !state.user?.neighborhood) {
       toast(state.user ? "먼저 내 동네를 설정해 주세요." : "로그인 후 내 동네를 설정할 수 있습니다.");
@@ -351,6 +379,65 @@ async function renderHome() {
     renderHome();
   });
   await loadListings();
+}
+
+async function loadKeywordBox() {
+  const box = document.getElementById("keywordBox");
+  if (!box) return;
+  if (!state.user) {
+    box.innerHTML = `<div class="keyword-inner"><span class="keyword-icon" aria-hidden="true">🔔</span>
+      <span><strong>관심 키워드 알림</strong><small>로그인하면 원하는 상품·강사가 올라올 때 모아 볼 수 있습니다.</small></span>
+      <button class="btn secondary" id="kwLogin">로그인</button></div>`;
+    document.getElementById("kwLogin").addEventListener("click", () => showAuth("login"));
+    return;
+  }
+  try {
+    const data = await api("/api/keywords");
+    box.innerHTML = `<div class="keyword-inner"><span class="keyword-icon" aria-hidden="true">🔔</span>
+      <span class="keyword-main"><strong>관심 키워드 알림</strong>
+      <span class="keyword-chips">${data.keywords.length
+        ? data.keywords.map((k) => `<button class="kw-chip" data-kw-search="${esc(k.keyword)}">${esc(k.keyword)}${k.match_count ? ` <b>${k.match_count}</b>` : ""}<span data-kw-delete="${esc(k.keyword)}" aria-label="${esc(k.keyword)} 삭제">×</span></button>`).join("")
+        : "<small>키워드를 등록하면 맞는 글이 몇 건인지 보여 드립니다.</small>"}</span></span>
+      <form id="kwForm" class="kw-form"><input id="kwInput" maxlength="30" placeholder="예: 자전거, AI 강의" aria-label="관심 키워드">
+      <button class="btn secondary" type="submit">등록</button></form></div>`;
+    document.getElementById("kwForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/keywords", { method: "POST", body: JSON.stringify({ keyword: document.getElementById("kwInput").value }) });
+        toast("관심 키워드를 등록했습니다."); loadKeywordBox();
+      } catch (err) { toast(err.message); }
+    });
+    box.querySelectorAll("[data-kw-search]").forEach((b) => b.addEventListener("click", async (e) => {
+      const del = e.target.closest("[data-kw-delete]");
+      if (del) {
+        e.stopPropagation();
+        await api("/api/keywords", { method: "DELETE", body: JSON.stringify({ keyword: del.dataset.kwDelete }) });
+        toast("키워드를 삭제했습니다."); loadKeywordBox(); return;
+      }
+      state.q = b.dataset.kwSearch;
+      const input = document.getElementById("searchInput");
+      if (input) input.value = state.q;
+      loadListings();
+      document.getElementById("listingArea")?.scrollIntoView({ behavior: "smooth" });
+    }));
+  } catch (_) { box.innerHTML = ""; }
+}
+
+async function loadRecent() {
+  const area = document.getElementById("recentArea");
+  if (!area || !state.user) return;
+  try {
+    const data = await api("/api/my");
+    if (!data.recent?.length) { area.innerHTML = ""; return; }
+    area.innerHTML = `<div class="section-head"><h2>최근 본 글</h2></div>
+      <div class="recent-row">${data.recent.map((item) => `
+        <button class="recent-card" data-open-listing="${item.id}">
+          <span class="recent-thumb">${item.photo ? `<img src="${esc(item.photo)}" alt="" loading="lazy">` : `<span aria-hidden="true">${item.kind === "service" ? "🎓" : "🧺"}</span>`}</span>
+          <span class="recent-title">${esc(item.title)}</span>
+          <span class="recent-price">${item.kind === "service" && item.price <= 0 ? "상담 문의" : won(item.price)}</span>
+        </button>`).join("")}</div>`;
+    bindListingButtons(area);
+  } catch (_) { area.innerHTML = ""; }
 }
 
 async function loadHomeNews() {
@@ -432,11 +519,12 @@ async function showListing(id) {
       <p style="margin:16px 0 6px">${conditionBadge(item)}<span class="badge">${esc(item.category)}</span>
       ${item.status === "done" ? '<span class="badge done">거래완료</span>' : item.status === "reserved" ? '<span class="badge">예약중</span>' : ""}</p>
       <h2>${esc(item.title)}</h2>
-      <div class="seller-row">
+      <button class="seller-row seller-link" id="sellerProfileBtn" aria-label="${esc(item.seller_nickname)} 프로필 보기">
         <span class="avatar" aria-hidden="true">${initialOf(item.seller_nickname)}</span>
-        <span><strong>${esc(item.seller_nickname)}</strong>
-        <span class="meta">${esc(item.neighborhood || "동네 미설정")} · ${agoText(item.created_at)} · 찜 ${item.favorite_count}</span></span>
-      </div>
+        <span class="seller-main"><strong>${esc(item.seller_nickname)}</strong>
+        <span class="meta">${esc(item.neighborhood || "동네 미설정")} · ${item.bumped_at > item.created_at ? `끌올 ${agoText(item.bumped_at)}` : agoText(item.created_at)} · 관심 ${item.favorite_count} · 채팅 ${item.chat_count || 0} · 조회 ${item.view_count || 0}</span></span>
+        <span class="seller-temp"><small>매너온도</small>${mannerBar(item.seller?.manner_temp ?? 36.5)}</span>
+      </button>
       <p class="price${item.price > 0 ? "" : " consult"}" style="font-size:24px;margin:0 0 10px">${item.kind === "service" && item.price <= 0 ? "상담 문의" : won(item.price)}</p>
       <div class="detail-body">${esc(item.description || "설명이 없습니다.")}</div>
       <div class="notice">${esc(state.config.payment?.notice || "안전결제 준비 중입니다.")}<br>
@@ -444,10 +532,13 @@ async function showListing(id) {
       <div class="action-row">
         <button class="btn secondary" id="favBtn">${item.favorite ? "♥ 찜 취소" : "♡ 찜하기"}</button>
         ${mine
-          ? `<button class="btn" id="editBtn">수정하기</button><button class="btn danger" id="deleteBtn">삭제</button>`
-          : `<button class="btn" id="chatBtn">${item.kind === "service" ? "상담 문의하기" : "채팅하기"}</button>`}
+          ? `<button class="btn" id="editBtn">수정하기</button><button class="btn amber" id="bumpBtn">⬆ 끌올하기</button><button class="btn danger" id="deleteBtn">삭제</button>`
+          : `<button class="btn" id="chatBtn">${item.kind === "service" ? "상담 문의하기" : "채팅하기"}</button>
+             ${item.kind === "product" && item.price > 0 ? `<button class="btn amber" id="offerBtn">가격 제안</button>` : ""}`}
       </div>
-      ${mine ? "" : `<div class="small-actions">
+      ${mine ? `<p class="meta" style="margin-top:12px">끌올하면 목록 맨 위로 올라갑니다. 1시간에 한 번 할 수 있습니다.</p>`
+        : `<div class="small-actions">
+        <button id="reviewBtn">⭐ 거래 후기 남기기</button>
         <button id="reportBtn">🚨 신고하기</button>
         <button id="blockBtn">⛔ 이 사용자 차단</button>
       </div>`}
@@ -460,7 +551,14 @@ async function showListing(id) {
         showListing(id);
       } catch (err) { toast(err.message); }
     });
+    document.getElementById("sellerProfileBtn").addEventListener("click", () => showSellerProfile(item.user_id));
     if (mine) {
+      document.getElementById("bumpBtn").addEventListener("click", async () => {
+        try {
+          await api(`/api/listings/${id}/bump`, { method: "POST", body: "{}" });
+          toast("목록 맨 위로 끌어올렸습니다."); closeModal(); renderHome();
+        } catch (err) { toast(err.message); }
+      });
       document.getElementById("editBtn").addEventListener("click", () => { closeModal(); renderWrite(item); });
       document.getElementById("deleteBtn").addEventListener("click", async () => {
         if (!confirm("이 글을 삭제할까요?")) return;
@@ -481,6 +579,8 @@ async function showListing(id) {
           renderChatRoom(data.chat_id);
         } catch (err) { toast(err.message); }
       });
+      document.getElementById("offerBtn")?.addEventListener("click", () => showOffer(item));
+      document.getElementById("reviewBtn").addEventListener("click", () => showReviewForm(item));
       document.getElementById("reportBtn").addEventListener("click", () => showReport("listing", id));
       document.getElementById("blockBtn").addEventListener("click", async () => {
         if (!state.user) return showAuth("login");
@@ -491,6 +591,90 @@ async function showListing(id) {
         } catch (err) { toast(err.message); }
       });
     }
+  } catch (err) { toast(err.message); }
+}
+
+function showOffer(item) {
+  if (!state.user) return showAuth("login");
+  openModal(`
+    <h2>가격 제안하기</h2>
+    <p class="meta">현재 가격 ${won(item.price)} · 제안은 채팅으로 전달됩니다. 안전결제는 준비 중이니, 약속은 채팅으로 정하고 직접 거래해 주세요.</p>
+    <form id="offerForm">
+      <label for="offerPrice">제안 가격(원)</label>
+      <input id="offerPrice" type="number" min="100" step="100" required placeholder="예: ${Math.max(100, Math.round(item.price * 0.9 / 100) * 100).toLocaleString("ko-KR")}">
+      <label for="offerMsg">함께 보낼 말 (선택)</label>
+      <input id="offerMsg" maxlength="500" placeholder="예: 오늘 바로 거래할 수 있습니다">
+      <button class="btn block" type="submit">채팅으로 제안 보내기</button>
+    </form>`);
+  document.getElementById("offerForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const data = await api(`/api/listings/${item.id}/offer`, { method: "POST", body: JSON.stringify({
+        price: Number(document.getElementById("offerPrice").value),
+        message: document.getElementById("offerMsg").value,
+      }) });
+      closeModal(); toast("가격 제안을 보냈습니다."); renderChatRoom(data.chat_id);
+    } catch (err) { toast(err.message); }
+  });
+}
+
+function showReviewForm(item) {
+  if (!state.user) return showAuth("login");
+  openModal(`
+    <h2>거래 후기 남기기</h2>
+    <p class="meta">이 글과 채팅한 분만 후기를 남길 수 있습니다. 후기는 판매자 매너온도에 반영됩니다.</p>
+    <form id="reviewForm">
+      <label for="reviewRating">별점</label>
+      <select id="reviewRating">
+        <option value="5">★★★★★ 아주 좋았어요</option>
+        <option value="4">★★★★☆ 좋았어요</option>
+        <option value="3">★★★☆☆ 보통이었어요</option>
+        <option value="2">★★☆☆☆ 아쉬웠어요</option>
+        <option value="1">★☆☆☆☆ 별로였어요</option>
+      </select>
+      <label for="reviewBody">후기 (선택)</label>
+      <textarea id="reviewBody" maxlength="500" placeholder="약속을 잘 지키셨는지, 상태가 설명과 같았는지 적어 주세요"></textarea>
+      <button class="btn block" type="submit">후기 등록</button>
+    </form>`);
+  document.getElementById("reviewForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/api/listings/${item.id}/review`, { method: "POST", body: JSON.stringify({
+        rating: Number(document.getElementById("reviewRating").value),
+        body: document.getElementById("reviewBody").value,
+      }) });
+      closeModal(); toast("후기를 남겼습니다. 감사합니다.");
+    } catch (err) { toast(err.message); }
+  });
+}
+
+async function showSellerProfile(userId) {
+  try {
+    const data = await api(`/api/users/${userId}`);
+    const seller = data.seller;
+    openModal(`
+      <div class="seller-head">
+        <span class="avatar big-avatar" aria-hidden="true">${initialOf(seller.nickname)}</span>
+        <span><h2 style="margin:0">${esc(seller.nickname)}</h2>
+        <p class="meta">${esc(seller.neighborhood || "동네 미설정")}
+          ${seller.neighborhood_verified ? '<span class="badge">✓ 동네 인증</span>' : '<span class="badge condition-used">동네 인증 준비 중</span>'}
+          · ${dateText(seller.joined_at)} 가입</p></span>
+      </div>
+      <div class="manner-box">
+        <div class="manner-row"><span>매너온도</span>${mannerBar(seller.manner_temp)}</div>
+        <p class="meta">거래완료 ${seller.done_count}건 · 후기 ${seller.review_count}건${seller.review_count ? ` · 평균 ${stars(seller.review_avg)} ${seller.review_avg}` : ""} · 판매·등록 ${seller.listing_count}건<br>
+        매너온도는 실제 거래완료와 후기만 반영합니다.</p>
+      </div>
+      <h3 class="modal-section">거래 후기 ${data.reviews.length}건</h3>
+      ${data.reviews.length ? data.reviews.map((r) => `
+        <div class="review-item"><strong>${stars(r.rating)}</strong> <span class="meta">${esc(r.reviewer_nickname)} · ${agoText(r.created_at)} · ${esc(r.listing_title)}</span>
+        ${r.body ? `<p>${esc(r.body)}</p>` : ""}</div>`).join("")
+        : "<p class='meta'>아직 받은 후기가 없습니다.</p>"}
+      <h3 class="modal-section">판매·등록한 글 ${data.listings.length}건</h3>
+      ${data.listings.length ? `<div class="card-list">${data.listings.map(listingCard).join("")}</div>`
+        : "<p class='meta'>공개된 글이 없습니다.</p>"}
+    `);
+    bindListingButtons(modalBody);
   } catch (err) { toast(err.message); }
 }
 
@@ -760,6 +944,8 @@ async function renderMy() {
           <div class="stat"><strong>${data.favorites.length}</strong><span>찜</span></div>
           <div class="stat"><strong>${data.blocks.length}</strong><span>차단</span></div>
         </div>
+        <div class="profile-manner"><span>내 매너온도</span>${mannerBar(data.seller?.manner_temp ?? 36.5)}
+          <small>거래완료 ${data.seller?.done_count || 0}건 · 후기 ${data.seller?.review_count || 0}건 반영</small></div>
         <div class="action-row">
           <button class="btn secondary" id="profileBtn">닉네임·동네 수정</button>
           <button class="btn secondary" id="logoutBtn">로그아웃</button>
@@ -771,6 +957,13 @@ async function renderMy() {
       </section>
       <section class="panel"><h2>찜한 글 ${data.favorites.length}건</h2>
         ${data.favorites.length ? `<div class="card-list">${data.favorites.map(listingCard).join("")}</div>` : "<p>마음에 드는 글을 찜하면 여기에 모입니다.</p>"}
+      </section>
+      <section class="panel"><h2>🔔 관심 키워드</h2>
+        ${data.keywords?.length ? `<span class="keyword-chips">${data.keywords.map((k) => `<span class="kw-chip static">${esc(k)}</span>`).join("")}</span>
+          <p>홈에서 키워드를 누르면 맞는 글을 모아 볼 수 있습니다.</p>` : "<p>홈에서 관심 키워드를 등록하면 맞는 글이 몇 건인지 알려 드립니다.</p>"}
+      </section>
+      <section class="panel"><h2>최근 본 글 ${data.recent?.length || 0}건</h2>
+        ${data.recent?.length ? `<div class="card-list">${data.recent.map(listingCard).join("")}</div>` : "<p>둘러본 글이 여기에 모입니다.</p>"}
       </section>
       <section class="panel"><h2>차단한 사용자</h2>
         ${data.blocks.length ? data.blocks.map((b) => `<p>${esc(b.nickname)} <button class="chip" data-unblock="${b.id}">차단 해제</button></p>`).join("") : "<p>차단한 사용자가 없습니다.</p>"}

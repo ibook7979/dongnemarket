@@ -140,12 +140,44 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_listings_kind ON listings(kind, hidden, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_news_created ON news(pinned DESC, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);
+            CREATE TABLE IF NOT EXISTS keyword_alerts(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              keyword TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              UNIQUE(user_id, keyword)
+            );
+            CREATE TABLE IF NOT EXISTS recent_views(
+              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
+              viewed_at INTEGER NOT NULL,
+              PRIMARY KEY(user_id, listing_id)
+            );
+            CREATE TABLE IF NOT EXISTS reviews(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
+              reviewer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              seller_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+              body TEXT DEFAULT '',
+              created_at INTEGER NOT NULL,
+              UNIQUE(listing_id, reviewer_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_reviews_seller ON reviews(seller_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_recent_user ON recent_views(user_id, viewed_at DESC);
             """
         )
         # 기존 DB 마이그레이션: 상품 새 상품/중고 구분 컬럼 (기존 상품은 중고로 간주)
         cols = [r[1] for r in c.execute("PRAGMA table_info(listings)").fetchall()]
         if "condition" not in cols:
             c.execute("ALTER TABLE listings ADD COLUMN condition TEXT NOT NULL DEFAULT 'used'")
+        if "bumped_at" not in cols:
+            c.execute("ALTER TABLE listings ADD COLUMN bumped_at INTEGER DEFAULT 0")
+        if "view_count" not in cols:
+            c.execute("ALTER TABLE listings ADD COLUMN view_count INTEGER DEFAULT 0")
+        ucols = [r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()]
+        if "neighborhood_verified" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN neighborhood_verified INTEGER DEFAULT 0")
     # 관리자 초기 계정: 환경변수로만 받음
     email = os.environ.get("ADMIN_EMAIL", "").strip().lower()
     password = os.environ.get("ADMIN_PASSWORD", "")
@@ -182,7 +214,22 @@ def public_user(row):
     return {
         "id": row["id"], "email": row["email"], "nickname": row["nickname"],
         "neighborhood": row["neighborhood"], "is_admin": bool(row["is_admin"]),
+        "neighborhood_verified": bool(row["neighborhood_verified"]) if "neighborhood_verified" in row.keys() else False,
     }
+
+
+def seller_stats(c, seller_id):
+    total = c.execute("SELECT COUNT(*) n FROM listings WHERE user_id=? AND hidden=0", (seller_id,)).fetchone()["n"]
+    done = c.execute("SELECT COUNT(*) n FROM listings WHERE user_id=? AND status='done'", (seller_id,)).fetchone()["n"]
+    rev = c.execute("SELECT COUNT(*) n, COALESCE(AVG(rating),0) avg FROM reviews WHERE seller_id=?", (seller_id,)).fetchone()
+    # 매너온도: 실제 거래완료·후기만 반영. 기록이 없으면 시작값 36.5도.
+    temp = 36.5 + min(done, 20) * 0.2
+    if rev["n"]:
+        temp += (rev["avg"] - 3) * 0.8
+    temp = max(0.0, min(99.0, round(temp, 1)))
+    return {"listing_count": total, "done_count": done,
+            "review_count": rev["n"], "review_avg": round(rev["avg"], 1) if rev["n"] else 0,
+            "manner_temp": temp}
 
 
 def listing_dict(c, row, user_id=None):
@@ -200,7 +247,11 @@ def listing_dict(c, row, user_id=None):
         "price": row["price"], "description": row["description"],
         "neighborhood": row["neighborhood"], "photo": row["photo"], "status": row["status"],
         "hidden": bool(row["hidden"]), "created_at": row["created_at"],
+        "bumped_at": (row["bumped_at"] if "bumped_at" in row.keys() else 0) or 0,
+        "view_count": (row["view_count"] if "view_count" in row.keys() else 0) or 0,
+        "chat_count": c.execute("SELECT COUNT(*) n FROM chats WHERE listing_id=?", (row["id"],)).fetchone()["n"],
         "favorite": bool(fav), "favorite_count": fav_count,
+        "seller": seller_stats(c, row["user_id"]),
     }
 
 
@@ -476,7 +527,7 @@ class Handler(BaseHTTPRequestHandler):
                     where.append("l.user_id NOT IN (SELECT blocked_id FROM blocks WHERE user_id=?)")
                     params.append(user["id"])
                 rows = c.execute(
-                    LISTING_SELECT + " WHERE " + " AND ".join(where) + " ORDER BY l.created_at DESC LIMIT 200",
+                    LISTING_SELECT + " WHERE " + " AND ".join(where) + " ORDER BY COALESCE(NULLIF(l.bumped_at,0), l.created_at) DESC LIMIT 200",
                     params,
                 ).fetchall()
                 return self.send_json(200, {"ok": True, "listings": [
@@ -488,6 +539,13 @@ class Handler(BaseHTTPRequestHandler):
                 row = c.execute(LISTING_SELECT + " WHERE l.id=?", (int(m.group(1)),)).fetchone()
                 if not row or (row["hidden"] and not (user and (user["id"] == row["user_id"] or user["is_admin"]))):
                     return self.error(404, "글을 찾을 수 없습니다.")
+                if not user or user["id"] != row["user_id"]:
+                    c.execute("UPDATE listings SET view_count=COALESCE(view_count,0)+1 WHERE id=?", (row["id"],))
+                if user:
+                    c.execute("INSERT INTO recent_views(user_id,listing_id,viewed_at) VALUES(?,?,?) "
+                              "ON CONFLICT(user_id,listing_id) DO UPDATE SET viewed_at=excluded.viewed_at",
+                              (user["id"], row["id"], now()))
+                row = c.execute(LISTING_SELECT + " WHERE l.id=?", (row["id"],)).fetchone()
                 return self.send_json(200, {"ok": True, "listing": listing_dict(c, row, user["id"] if user else None)})
 
             # ----- 글 등록/수정/삭제 -----
@@ -724,12 +782,149 @@ class Handler(BaseHTTPRequestHandler):
                 blocks = c.execute(
                     "SELECT u.id, u.nickname FROM blocks b JOIN users u ON u.id=b.blocked_id WHERE b.user_id=?",
                     (user["id"],)).fetchall()
+                recent = c.execute(
+                    LISTING_SELECT + " JOIN recent_views rv ON rv.listing_id=l.id WHERE rv.user_id=? AND l.hidden=0"
+                    " ORDER BY rv.viewed_at DESC LIMIT 12", (user["id"],)).fetchall()
+                kws = c.execute("SELECT keyword FROM keyword_alerts WHERE user_id=? ORDER BY created_at",
+                                (user["id"],)).fetchall()
                 return self.send_json(200, {
-                    "ok": True, "user": public_user(user),
+                    "ok": True, "user": public_user(user), "seller": seller_stats(c, user["id"]),
                     "my_listings": [listing_dict(c, r, user["id"]) for r in mine],
                     "favorites": [listing_dict(c, r, user["id"]) for r in favs],
+                    "recent": [listing_dict(c, r, user["id"]) for r in recent],
+                    "keywords": [r["keyword"] for r in kws],
                     "blocks": [{"id": r["id"], "nickname": r["nickname"]} for r in blocks],
                 })
+
+
+            # ----- 끌올 -----
+            m = re.match(r"^/api/listings/(\d+)/bump$", path)
+            if m and method == "POST":
+                user = self.require_user(c)
+                if not user:
+                    return
+                row = c.execute("SELECT * FROM listings WHERE id=?", (int(m.group(1)),)).fetchone()
+                if not row:
+                    return self.error(404, "글을 찾을 수 없습니다.")
+                if row["user_id"] != user["id"]:
+                    return self.error(403, "내 글만 끌어올릴 수 있습니다.")
+                if row["status"] == "done":
+                    return self.error(400, "거래완료된 글은 끌어올릴 수 없습니다.")
+                last = max(row["bumped_at"] or 0, row["created_at"])
+                if now() - last < 3600:
+                    return self.error(429, "끌어올리기는 1시간에 한 번 할 수 있습니다.")
+                c.execute("UPDATE listings SET bumped_at=?, updated_at=? WHERE id=?", (now(), now(), row["id"]))
+                return self.send_json(200, {"ok": True, "bumped_at": now()})
+
+            # ----- 가격 제안 (채팅으로 전달, 안전결제 준비 중) -----
+            m = re.match(r"^/api/listings/(\d+)/offer$", path)
+            if m and method == "POST":
+                user = self.require_user(c)
+                if not user:
+                    return
+                row = c.execute("SELECT * FROM listings WHERE id=? AND hidden=0", (int(m.group(1)),)).fetchone()
+                if not row:
+                    return self.error(404, "글을 찾을 수 없습니다.")
+                if row["user_id"] == user["id"]:
+                    return self.error(400, "내 글에는 가격을 제안할 수 없습니다.")
+                data = self.read_json()
+                try:
+                    offer = int(data.get("price") or 0)
+                except (TypeError, ValueError):
+                    return self.error(400, "제안 가격은 숫자로 입력해 주세요.")
+                if offer <= 0:
+                    return self.error(400, "제안 가격을 입력해 주세요.")
+                chat = c.execute("SELECT * FROM chats WHERE listing_id=? AND buyer_id=?",
+                                 (row["id"], user["id"])).fetchone()
+                if not chat:
+                    cur = c.execute("INSERT INTO chats(listing_id,buyer_id,seller_id,kind,created_at) VALUES(?,?,?,?,?)",
+                                    (row["id"], user["id"], row["user_id"], "chat", now()))
+                    chat = c.execute("SELECT * FROM chats WHERE id=?", (cur.lastrowid,)).fetchone()
+                body = f"가격 제안: {offer:,}원에 거래 가능할까요?"
+                extra = str(data.get("message", "")).strip()[:500]
+                if extra:
+                    body += " " + extra
+                c.execute("INSERT INTO messages(chat_id,sender_id,body,created_at) VALUES(?,?,?,?)",
+                          (chat["id"], user["id"], body, now()))
+                return self.send_json(200, {"ok": True, "chat_id": chat["id"]})
+
+            # ----- 거래 후기 (실제 채팅한 상대만) -----
+            m = re.match(r"^/api/listings/(\d+)/review$", path)
+            if m and method == "POST":
+                user = self.require_user(c)
+                if not user:
+                    return
+                row = c.execute("SELECT * FROM listings WHERE id=?", (int(m.group(1)),)).fetchone()
+                if not row:
+                    return self.error(404, "글을 찾을 수 없습니다.")
+                if row["user_id"] == user["id"]:
+                    return self.error(400, "내 글에는 후기를 남길 수 없습니다.")
+                if not c.execute("SELECT 1 FROM chats WHERE listing_id=? AND buyer_id=?",
+                                 (row["id"], user["id"])).fetchone():
+                    return self.error(403, "이 글과 채팅한 분만 후기를 남길 수 있습니다.")
+                data = self.read_json()
+                try:
+                    rating = int(data.get("rating") or 0)
+                except (TypeError, ValueError):
+                    return self.error(400, "별점을 선택해 주세요.")
+                if rating < 1 or rating > 5:
+                    return self.error(400, "별점은 1점부터 5점까지 선택해 주세요.")
+                body = str(data.get("body", "")).strip()[:500]
+                c.execute("INSERT INTO reviews(listing_id,reviewer_id,seller_id,rating,body,created_at) VALUES(?,?,?,?,?,?) "
+                          "ON CONFLICT(listing_id,reviewer_id) DO UPDATE SET rating=excluded.rating, body=excluded.body, created_at=excluded.created_at",
+                          (row["id"], user["id"], row["user_id"], rating, body, now()))
+                return self.send_json(201, {"ok": True, "seller": seller_stats(c, row["user_id"])})
+
+            # ----- 판매자 프로필 -----
+            m = re.match(r"^/api/users/(\d+)$", path)
+            if m and method == "GET":
+                user = self.current_user(c)
+                seller = c.execute("SELECT * FROM users WHERE id=? AND suspended=0", (int(m.group(1)),)).fetchone()
+                if not seller:
+                    return self.error(404, "사용자를 찾을 수 없습니다.")
+                rows = c.execute(LISTING_SELECT + " WHERE l.user_id=? AND l.hidden=0 "
+                                 "ORDER BY COALESCE(NULLIF(l.bumped_at,0), l.created_at) DESC LIMIT 50",
+                                 (seller["id"],)).fetchall()
+                revs = c.execute("SELECT r.*, u.nickname AS reviewer_nickname, l.title AS listing_title "
+                                 "FROM reviews r JOIN users u ON u.id=r.reviewer_id JOIN listings l ON l.id=r.listing_id "
+                                 "WHERE r.seller_id=? ORDER BY r.created_at DESC LIMIT 50", (seller["id"],)).fetchall()
+                return self.send_json(200, {"ok": True,
+                    "seller": {"id": seller["id"], "nickname": seller["nickname"],
+                               "neighborhood": seller["neighborhood"],
+                               "neighborhood_verified": bool(seller["neighborhood_verified"]) if "neighborhood_verified" in seller.keys() else False,
+                               "joined_at": seller["created_at"], **seller_stats(c, seller["id"])},
+                    "listings": [listing_dict(c, r, user["id"] if user else None) for r in rows],
+                    "reviews": [{"id": r["id"], "rating": r["rating"], "body": r["body"],
+                                 "reviewer_nickname": r["reviewer_nickname"], "listing_title": r["listing_title"],
+                                 "created_at": r["created_at"]} for r in revs]})
+
+            # ----- 관심 키워드 알림 -----
+            if path == "/api/keywords" and method in ("GET", "POST", "DELETE"):
+                user = self.require_user(c)
+                if not user:
+                    return
+                if method == "POST":
+                    data = self.read_json()
+                    keyword = str(data.get("keyword", "")).strip()[:30]
+                    if not keyword:
+                        return self.error(400, "키워드를 입력해 주세요.")
+                    count = c.execute("SELECT COUNT(*) n FROM keyword_alerts WHERE user_id=?", (user["id"],)).fetchone()["n"]
+                    if count >= 10:
+                        return self.error(400, "관심 키워드는 10개까지 등록할 수 있습니다.")
+                    c.execute("INSERT OR IGNORE INTO keyword_alerts(user_id,keyword,created_at) VALUES(?,?,?)",
+                              (user["id"], keyword, now()))
+                if method == "DELETE":
+                    data = self.read_json()
+                    c.execute("DELETE FROM keyword_alerts WHERE user_id=? AND keyword=?",
+                              (user["id"], str(data.get("keyword", "")).strip()))
+                rows = c.execute("SELECT keyword FROM keyword_alerts WHERE user_id=? ORDER BY created_at", (user["id"],)).fetchall()
+                out = []
+                for r in rows:
+                    like = f"%{r['keyword']}%"
+                    n = c.execute("SELECT COUNT(*) n FROM listings WHERE hidden=0 AND user_id!=? AND (title LIKE ? OR description LIKE ?)",
+                                  (user["id"], like, like)).fetchone()["n"]
+                    out.append({"keyword": r["keyword"], "match_count": n})
+                return self.send_json(200, {"ok": True, "keywords": out})
 
             # ----- 관리자 -----
             if path.startswith("/api/admin/"):
